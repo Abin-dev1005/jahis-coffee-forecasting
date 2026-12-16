@@ -1,8 +1,8 @@
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
-from datetime import timedelta
-import pandas as pd
+from datetime import datetime, timedelta
+import csv
 import joblib
 
 app = FastAPI(
@@ -51,12 +51,27 @@ def forecast_sales(
     if not DATA_PATH.exists():
         raise HTTPException(status_code=500, detail="File data historis tidak ditemukan.")
 
-    history = pd.read_csv(DATA_PATH, parse_dates=["date"])
-    if history.empty:
+    history = []
+    with DATA_PATH.open("r", encoding="utf-8", newline="") as data_file:
+        for row in csv.DictReader(data_file):
+            history.append({
+                "date": datetime.strptime(row["date"], "%Y-%m-%d"),
+                "menu_name": row["menu_name"],
+                "category": row["category"],
+                "qty_sold": float(row["qty_sold"]),
+            })
+
+    if not history:
         raise HTTPException(status_code=400, detail="Data historis kosong.")
 
-    last_date = history["date"].max()
-    menus = history[["menu_name", "category"]].drop_duplicates().to_dict("records")
+    last_date = max(row["date"] for row in history)
+    menus = []
+    seen_menus = set()
+    for row in history:
+        menu_key = (row["menu_name"], row["category"])
+        if menu_key not in seen_menus:
+            seen_menus.add(menu_key)
+            menus.append({"menu_name": row["menu_name"], "category": row["category"]})
 
     predictions = []
 
@@ -66,7 +81,10 @@ def forecast_sales(
         for item in menus:
             m_name = item["menu_name"]
             m_cat = item["category"]
-            m_hist = history[history["menu_name"] == m_name].sort_values("date")
+            m_hist = sorted(
+                (row for row in history if row["menu_name"] == m_name),
+                key=lambda row: row["date"],
+            )
 
             if len(m_hist) < 7:
                 raise HTTPException(
@@ -75,13 +93,15 @@ def forecast_sales(
                 )
 
             row = {
-                "day_of_week": target_date.dayofweek,
-                "is_weekend": int(target_date.dayofweek >= 5),
+                "day_of_week": target_date.weekday(),
+                "is_weekend": int(target_date.weekday() >= 5),
                 "day_of_month": target_date.day,
                 "month": target_date.month,
-                "lag_1": float(m_hist["qty_sold"].iloc[-1]),
-                "lag_7": float(m_hist["qty_sold"].iloc[-7]),
-                "rolling_mean_7": float(m_hist["qty_sold"].tail(7).mean()),
+                "lag_1": m_hist[-1]["qty_sold"],
+                "lag_7": m_hist[-7]["qty_sold"],
+                "rolling_mean_7": sum(
+                    value["qty_sold"] for value in m_hist[-7:]
+                ) / 7,
             }
 
             # One-hot encoding sesuai urutan kolom saat training
@@ -89,7 +109,7 @@ def forecast_sales(
                 if col not in row:
                     row[col] = 1 if col in (f"menu_name_{m_name}", f"category_{m_cat}") else 0
 
-            X_pred = pd.DataFrame([row])[feature_cols]
+            X_pred = [[row[col] for col in feature_cols]]
             pred_qty = max(1, int(round(float(model.predict(X_pred)[0]))))
 
             predictions.append({
@@ -100,23 +120,28 @@ def forecast_sales(
             })
 
             # Tambahkan hasil prediksi ke history sementara untuk fitur lag hari berikutnya
-            history = pd.concat([history, pd.DataFrame([{
+            history.append({
                 "date": target_date,
                 "menu_name": m_name,
                 "category": m_cat,
                 "qty_sold": pred_qty
-            }])], ignore_index=True)
+            })
 
     # Susun ranking menu dari paling laku ke paling tidak laku
-    pred_df = pd.DataFrame(predictions)
-    ranking = (
-        pred_df.groupby(["menu_name", "category"])["predicted_qty"]
-        .sum()
-        .sort_values(ascending=False)
-        .reset_index()
-        .rename(columns={"predicted_qty": "total_predicted_qty"})
-        .to_dict("records")
-    )
+    ranking_totals = {}
+    for prediction in predictions:
+        key = (prediction["menu_name"], prediction["category"])
+        ranking_totals[key] = ranking_totals.get(key, 0) + prediction["predicted_qty"]
+
+    ranking = [
+        {
+            "menu_name": menu_name,
+            "category": category,
+            "total_predicted_qty": total,
+        }
+        for (menu_name, category), total in ranking_totals.items()
+    ]
+    ranking.sort(key=lambda item: item["total_predicted_qty"], reverse=True)
 
     return {
         "model_used": model_name,

@@ -9,6 +9,14 @@ Proyek ini sudah dilengkapi dengan `api/index.py` dan `vercel.json` untuk deploy
 3. Biarkan framework/preset sebagai konfigurasi Python; tidak perlu perintah build khusus.
 4. Deploy, lalu akses `/health` untuk memastikan model berhasil dimuat.
 
+Untuk menjalankan ulang pelatihan model secara lokal:
+
+```bash
+pip install -r requirements.txt
+pip install -r requirements-dev.txt
+python train.py
+```
+
 Endpoint utama:
 - `/health`
 - `/forecast?days=7`
